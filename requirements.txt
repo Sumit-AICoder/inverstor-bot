@@ -1,0 +1,12 @@
+langgraph
+langchain
+langchain-openai
+pydantic
+python-dotenv
+pillow
+python-docx
+streamlit
+fastapi
+uvicorn[standard]
+websockets
+python-multipart
