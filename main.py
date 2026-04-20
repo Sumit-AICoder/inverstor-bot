@@ -31,6 +31,30 @@ class EditRequest(BaseModel):
     commentary: str
     original_file_path: str
 
+class GrammarRequest(BaseModel):
+    commentary: str
+
+@app.post("/check-grammar")
+async def check_grammar(request: GrammarRequest):
+    from press_release_bot import get_model
+    from langchain_core.messages import HumanMessage, SystemMessage
+    
+    llm = get_model(temperature=0)
+    
+    prompt = f"""
+    Review and fix any spelling, punctuation, or grammar errors in the following press release commentary. 
+    Maintain the professional tone and preserves all financial metrics and structured headers.
+    Only return the corrected text.
+    
+    TEXT TO REVIEW:
+    ---
+    {request.commentary}
+    ---
+    """
+    
+    response = llm.invoke(prompt)
+    return {"corrected_commentary": response.content}
+
 @app.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
     file_extension = os.path.splitext(file.filename)[1].lower()
@@ -51,18 +75,30 @@ async def websocket_process(websocket: WebSocket):
     try:
         data = await websocket.receive_text()
         params = json.loads(data)
+        msg_type = params.get("type", "initial")
         file_path = params.get("file_path")
         file_type = params.get("file_type")
+        extracted_data = params.get("extracted_data")
+        feedback = params.get("feedback")
+        feedback_history = params.get("feedback_history")
         
-        if not file_path or not os.path.exists(file_path):
-            await websocket.send_json({"error": "File not found."})
-            return
-
         inputs = {}
-        if file_type == "image":
-            inputs["image_path"] = file_path
+        if msg_type == "regenerate":
+            if not extracted_data:
+                await websocket.send_json({"error": "No extracted data provided for regeneration."})
+                return
+            inputs["extracted_data"] = extracted_data
+            inputs["feedback_history"] = feedback_history or [{"section": "General", "prompt": feedback}]
+            inputs["image_path"] = file_path # Keep for export node
+            inputs["input_word_path"] = file_path # Keep for export node
         else:
-            inputs["input_word_path"] = file_path
+            if not file_path or not os.path.exists(file_path):
+                await websocket.send_json({"error": "File not found."})
+                return
+            if file_type == "image":
+                inputs["image_path"] = file_path
+            else:
+                inputs["input_word_path"] = file_path
         
         inputs["revision_count"] = 0
 

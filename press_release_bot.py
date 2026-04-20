@@ -52,28 +52,32 @@ class GraphState(TypedDict):
     writing_plan: Optional[Dict] = None
     drafted_commentary: Optional[str] = None
     validation_feedback: Optional[str] = None
+    feedback_history: Optional[List[Dict[str, str]]] = None # [{section: "...", prompt: "..."}]
     revision_count: int
     output_word_path: Optional[str] = None
 
 # --- 3. Node Implementations ---
-
-def get_model():
+def get_model(temperature=0):
     return AzureChatOpenAI(
         azure_deployment=os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"),
         openai_api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
         azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
         api_key=os.getenv("AZURE_OPENAI_API_KEY"),
-        temperature=0,
+        temperature=temperature,
         request_timeout=180.0, # Increased to 180s for slow responses
         max_retries=3
     )
 
 def extract_data(state: GraphState):
+    if state.get("extracted_data"):
+        print("\n[STEP 1/4] --- SKIPPING DATA EXTRACTION (Already present) ---")
+        return {"revision_count": 0}
+
     print("\n[STEP 1/4] --- EXTRACTING DATA ---")
     image_path = state.get("image_path")
     word_path = state.get("input_word_path")
     
-    llm = get_model()
+    llm = get_model(temperature=0)
     
     if image_path:
         print(f"Processing image: {image_path}")
@@ -122,30 +126,61 @@ def extract_data(state: GraphState):
     
     else:
         raise ValueError("No input file provided (neither image nor word).")
-
 def generate_commentary(state: GraphState):
     rev_num = state.get("revision_count", 0)
-    if rev_num == 0:
+    history = state.get("feedback_history", [])
+    existing_draft = state.get("drafted_commentary", "")
+    
+    is_refinement = len(history) > 0 or rev_num > 0
+    
+    if not is_refinement:
         print("[STEP 2/4] --- ANALYZING DATA & DRAFTING INITIAL COMMENTARY ---")
     else:
         print(f"[STEP 2/4] --- REFINING COMMENTARY (Iteration {rev_num+1}) ---")
         
     data = state["extracted_data"]
-    feedback = state.get("validation_feedback", "")
     
-    llm = get_model()
+    feedback_context = ""
+    if history:
+        feedback_context = "\nCRITICAL REFINEMENT INSTRUCTIONS (PRIORITY):\n"
+        for item in history:
+            section = item.get("section", "General")
+            prompt = item.get("prompt", "")
+            feedback_context += f"- TARGET [{section}]: {prompt}\n"
+
+    # Use higher temperature for refinement to allow more creative adjustments
+    llm = get_model(temperature=0.5 if is_refinement else 0)
     
-    # Combined Planning + Generation to reduce one round trip
+    role_instruction = "Generate a professional press release commentary."
+    if is_refinement and existing_draft:
+        role_instruction = f"""
+        Refine and edit the existing press release commentary provided below. 
+        You MUST focus on the 'CRITICAL REFINEMENT INSTRUCTIONS' (listed below) which represent targeted user feedback.
+        
+        Guidelines for Refinement:
+        1. If feedback targets a specific [SECTION], modify that section primarily.
+        2. Maintain the metrics and facts from the raw data unless explicitly told to change them.
+        3. Do NOT rewrite the entire document from scratch; preserve sections that haven't been targeted by feedback.
+        4. Evolution: Feedback is cumulative. Ensure all previous feedback points in the history are still respected.
+        
+        EXISTING DRAFT TO REFINE:
+        ---
+        {existing_draft}
+        ---
+        """
+    
     prompt = f"""
-    Generate a professional press release commentary.
+    {role_instruction}
     
-    Data: {json.dumps(data, indent=2)}
-    Feedback for adjustment: {feedback}
+    RAW DATA FOR REFERENCE: 
+    {json.dumps(data, indent=2)}
     
-    MAPPING RULES:
+    {feedback_context}
+    
+    MAPPING RULES (ALWAYS FOLLOW):
     1. UVG mapping: <0% = Subdued, 0% = Flat, 1-3% = Low-single digit, 4-6% = Mid-single digit, 7-10% = High-single digit, 10-15% = Double-digit, 15%+ = Strong double-digit.
     
-    STRUCTURE:
+    OUTPUT STRUCTURE:
     1. Title & Date/Location.
     2. 'Overview' (Consolidated): Use numeric percentages for USG and UVG.
     3. Dynamic Category Sections: USG = Numeric Percentage, UVG = Qualitative Range (calculated from mapping rules).
@@ -153,6 +188,7 @@ def generate_commentary(state: GraphState):
     5. Footnotes.
     
     Requirements:
+    - If refining, do NOT ignore the previous draft, but significantly change segments targeted by feedback.
     - CONCISENESS is critical. Keep paragraphs focused.
     - Use EXACT category headers from data.
     """
@@ -164,7 +200,7 @@ def validate_commentary(state: GraphState):
     print("[STEP 3/4] --- VALIDATING COMPLIANCE ---")
     draft = state["drafted_commentary"]
     
-    llm = get_model()
+    llm = get_model(temperature=0)
     
     prompt = f"""
     Verify the draft:
